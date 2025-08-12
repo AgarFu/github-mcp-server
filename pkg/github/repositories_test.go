@@ -2434,3 +2434,305 @@ func Test_resolveGitReference(t *testing.T) {
 		})
 	}
 }
+
+func Test_CompareCommits(t *testing.T) {
+	// Verify tool definition once
+	mockClient := github.NewClient(nil)
+	tool, _ := CompareCommits(stubGetClientFn(mockClient), translations.NullTranslationHelper)
+	require.NoError(t, toolsnaps.Test(tool.Name, tool))
+
+	assert.Equal(t, "compare_commits", tool.Name)
+	assert.NotEmpty(t, tool.Description)
+	assert.Contains(t, tool.InputSchema.Properties, "owner")
+	assert.Contains(t, tool.InputSchema.Properties, "repo")
+	assert.Contains(t, tool.InputSchema.Properties, "base")
+	assert.Contains(t, tool.InputSchema.Properties, "head")
+	assert.Contains(t, tool.InputSchema.Properties, "page")
+	assert.Contains(t, tool.InputSchema.Properties, "perPage")
+	assert.ElementsMatch(t, tool.InputSchema.Required, []string{"owner", "repo", "base", "head"})
+
+	// Setup mock commits comparison response
+	mockComparison := &github.CommitsComparison{
+		BaseCommit: &github.RepositoryCommit{
+			SHA: github.Ptr("base123"),
+			Commit: &github.Commit{
+				Message: github.Ptr("Base commit"),
+				Author: &github.CommitAuthor{
+					Name:  github.Ptr("Base Author"),
+					Email: github.Ptr("base@example.com"),
+					Date:  &github.Timestamp{Time: time.Now().Add(-72 * time.Hour)},
+				},
+			},
+			Author: &github.User{
+				Login: github.Ptr("baseuser"),
+			},
+			HTMLURL: github.Ptr("https://github.com/owner/repo/commit/base123"),
+		},
+		MergeBaseCommit: &github.RepositoryCommit{
+			SHA: github.Ptr("merge123"),
+			Commit: &github.Commit{
+				Message: github.Ptr("Merge base commit"),
+			},
+		},
+		Status:       github.Ptr("ahead"),
+		AheadBy:      github.Ptr(5),
+		BehindBy:     github.Ptr(0),
+		TotalCommits: github.Ptr(5),
+		Commits: []*github.RepositoryCommit{
+			{
+				SHA: github.Ptr("commit1"),
+				Commit: &github.Commit{
+					Message: github.Ptr("First commit in range"),
+					Author: &github.CommitAuthor{
+						Name:  github.Ptr("Test User"),
+						Email: github.Ptr("test@example.com"),
+						Date:  &github.Timestamp{Time: time.Now().Add(-48 * time.Hour)},
+					},
+				},
+				Author: &github.User{
+					Login: github.Ptr("testuser"),
+				},
+				HTMLURL: github.Ptr("https://github.com/owner/repo/commit/commit1"),
+			},
+			{
+				SHA: github.Ptr("commit2"),
+				Commit: &github.Commit{
+					Message: github.Ptr("Second commit in range"),
+					Author: &github.CommitAuthor{
+						Name:  github.Ptr("Another User"),
+						Email: github.Ptr("another@example.com"),
+						Date:  &github.Timestamp{Time: time.Now().Add(-24 * time.Hour)},
+					},
+				},
+				Author: &github.User{
+					Login: github.Ptr("anotheruser"),
+				},
+				HTMLURL: github.Ptr("https://github.com/owner/repo/commit/commit2"),
+			},
+		},
+		Files: []*github.CommitFile{
+			{
+				Filename:  github.Ptr("README.md"),
+				Status:    github.Ptr("modified"),
+				Additions: github.Ptr(15),
+				Deletions: github.Ptr(3),
+				Changes:   github.Ptr(18),
+				Patch:     github.Ptr("@@ -1,5 +1,15 @@\n # Project\n+\n+New content added"),
+			},
+			{
+				Filename:  github.Ptr("src/main.go"),
+				Status:    github.Ptr("added"),
+				Additions: github.Ptr(25),
+				Deletions: github.Ptr(0),
+				Changes:   github.Ptr(25),
+			},
+		},
+		HTMLURL:      github.Ptr("https://github.com/owner/repo/compare/main...feature-branch"),
+		PermalinkURL: github.Ptr("https://github.com/owner/repo/compare/main...feature-branch"),
+		DiffURL:      github.Ptr("https://github.com/owner/repo/compare/main...feature-branch.diff"),
+		PatchURL:     github.Ptr("https://github.com/owner/repo/compare/main...feature-branch.patch"),
+		URL:          github.Ptr("https://api.github.com/repos/owner/repo/compare/main...feature-branch"),
+	}
+
+	tests := []struct {
+		name               string
+		mockedClient       *http.Client
+		requestArgs        map[string]interface{}
+		expectError        bool
+		expectedComparison *github.CommitsComparison
+		expectedErrMsg     string
+	}{
+		{
+			name: "successful comparison between branches",
+			mockedClient: mock.NewMockedHTTPClient(
+				mock.WithRequestMatchHandler(
+					mock.GetReposCompareByOwnerByRepoByBasehead,
+					expectQueryParams(t, map[string]string{
+						"page":     "1",
+						"per_page": "30",
+					}).andThen(
+						mockResponse(t, http.StatusOK, mockComparison),
+					),
+				),
+			),
+			requestArgs: map[string]interface{}{
+				"owner": "owner",
+				"repo":  "repo",
+				"base":  "main",
+				"head":  "feature-branch",
+			},
+			expectError:        false,
+			expectedComparison: mockComparison,
+		},
+		{
+			name: "successful comparison between commits with pagination",
+			mockedClient: mock.NewMockedHTTPClient(
+				mock.WithRequestMatchHandler(
+					mock.GetReposCompareByOwnerByRepoByBasehead,
+					expectQueryParams(t, map[string]string{
+						"page":     "2",
+						"per_page": "50",
+					}).andThen(
+						mockResponse(t, http.StatusOK, mockComparison),
+					),
+				),
+			),
+			requestArgs: map[string]interface{}{
+				"owner":   "owner",
+				"repo":    "repo",
+				"base":    "abc123def456",
+				"head":    "def456abc789",
+				"page":    float64(2),
+				"perPage": float64(50),
+			},
+			expectError:        false,
+			expectedComparison: mockComparison,
+		},
+		{
+			name: "successful comparison between tags",
+			mockedClient: mock.NewMockedHTTPClient(
+				mock.WithRequestMatchHandler(
+					mock.GetReposCompareByOwnerByRepoByBasehead,
+					expectQueryParams(t, map[string]string{
+						"page":     "1",
+						"per_page": "30",
+					}).andThen(
+						mockResponse(t, http.StatusOK, mockComparison),
+					),
+				),
+			),
+			requestArgs: map[string]interface{}{
+				"owner": "owner",
+				"repo":  "repo",
+				"base":  "v1.0.0",
+				"head":  "v2.0.0",
+			},
+			expectError:        false,
+			expectedComparison: mockComparison,
+		},
+		{
+			name: "comparison fails - base not found",
+			mockedClient: mock.NewMockedHTTPClient(
+				mock.WithRequestMatchHandler(
+					mock.GetReposCompareByOwnerByRepoByBasehead,
+					http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = w.Write([]byte(`{"message": "Base commit not found"}`))
+					}),
+				),
+			),
+			requestArgs: map[string]interface{}{
+				"owner": "owner",
+				"repo":  "repo",
+				"base":  "nonexistent-branch",
+				"head":  "main",
+			},
+			expectError:    true,
+			expectedErrMsg: "failed to compare commits",
+		},
+		{
+			name: "comparison fails - head not found",
+			mockedClient: mock.NewMockedHTTPClient(
+				mock.WithRequestMatchHandler(
+					mock.GetReposCompareByOwnerByRepoByBasehead,
+					http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = w.Write([]byte(`{"message": "Head commit not found"}`))
+					}),
+				),
+			),
+			requestArgs: map[string]interface{}{
+				"owner": "owner",
+				"repo":  "repo",
+				"base":  "main",
+				"head":  "nonexistent-commit",
+			},
+			expectError:    true,
+			expectedErrMsg: "failed to compare commits",
+		},
+		{
+			name: "comparison fails - repository not found",
+			mockedClient: mock.NewMockedHTTPClient(
+				mock.WithRequestMatchHandler(
+					mock.GetReposCompareByOwnerByRepoByBasehead,
+					http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = w.Write([]byte(`{"message": "Repository not found"}`))
+					}),
+				),
+			),
+			requestArgs: map[string]interface{}{
+				"owner": "owner",
+				"repo":  "nonexistent-repo",
+				"base":  "main",
+				"head":  "feature-branch",
+			},
+			expectError:    true,
+			expectedErrMsg: "failed to compare commits",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Setup client with mock
+			client := github.NewClient(tc.mockedClient)
+			_, handler := CompareCommits(stubGetClientFn(client), translations.NullTranslationHelper)
+
+			// Create call request
+			request := createMCPRequest(tc.requestArgs)
+
+			// Call handler
+			result, err := handler(context.Background(), request)
+
+			// Verify results
+			if tc.expectError {
+				require.NoError(t, err)
+				require.True(t, result.IsError)
+				errorContent := getErrorResult(t, result)
+				assert.Contains(t, errorContent.Text, tc.expectedErrMsg)
+				return
+			}
+
+			require.NoError(t, err)
+			require.False(t, result.IsError)
+
+			// Parse the result and get the text content if no error
+			textContent := getTextResult(t, result)
+
+			// Unmarshal and verify the result
+			var returnedComparison github.CommitsComparison
+			err = json.Unmarshal([]byte(textContent.Text), &returnedComparison)
+			require.NoError(t, err)
+
+			// Verify comparison details
+			assert.Equal(t, *tc.expectedComparison.BaseCommit.SHA, *returnedComparison.BaseCommit.SHA)
+			assert.Equal(t, *tc.expectedComparison.Status, *returnedComparison.Status)
+			assert.Equal(t, *tc.expectedComparison.AheadBy, *returnedComparison.AheadBy)
+			assert.Equal(t, *tc.expectedComparison.BehindBy, *returnedComparison.BehindBy)
+			assert.Equal(t, *tc.expectedComparison.TotalCommits, *returnedComparison.TotalCommits)
+
+			// Verify commits in comparison
+			assert.Len(t, returnedComparison.Commits, len(tc.expectedComparison.Commits))
+			for i, commit := range returnedComparison.Commits {
+				assert.Equal(t, *tc.expectedComparison.Commits[i].SHA, *commit.SHA)
+				assert.Equal(t, *tc.expectedComparison.Commits[i].Commit.Message, *commit.Commit.Message)
+				assert.Equal(t, *tc.expectedComparison.Commits[i].Author.Login, *commit.Author.Login)
+			}
+
+			// Verify files changed
+			assert.Len(t, returnedComparison.Files, len(tc.expectedComparison.Files))
+			for i, file := range returnedComparison.Files {
+				assert.Equal(t, *tc.expectedComparison.Files[i].Filename, *file.Filename)
+				assert.Equal(t, *tc.expectedComparison.Files[i].Status, *file.Status)
+				assert.Equal(t, *tc.expectedComparison.Files[i].Additions, *file.Additions)
+				assert.Equal(t, *tc.expectedComparison.Files[i].Deletions, *file.Deletions)
+				assert.Equal(t, *tc.expectedComparison.Files[i].Changes, *file.Changes)
+			}
+
+			// Verify URLs
+			assert.Equal(t, *tc.expectedComparison.HTMLURL, *returnedComparison.HTMLURL)
+			assert.Equal(t, *tc.expectedComparison.DiffURL, *returnedComparison.DiffURL)
+			assert.Equal(t, *tc.expectedComparison.PatchURL, *returnedComparison.PatchURL)
+		})
+	}
+}
